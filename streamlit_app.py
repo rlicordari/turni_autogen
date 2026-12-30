@@ -1573,6 +1573,8 @@ DEFAULT_SETTINGS = {
     "receipt_cc_emails": ["utic@polime.it"],
     # Il mese successivo si chiude da solo il giorno N alle 00:00 (ora italiana); 0 = mai.
     "auto_close_day": ew.DEFAULT_CLOSE_DAY,
+    # Riapertura manuale dell'admin: fino a questa data la chiusura automatica non vale ("" = nessuna).
+    "manual_open_until": "",
 }
 
 AUDIT_FIELDS = usvc.AUDIT_FIELDS
@@ -1654,6 +1656,8 @@ def _load_app_settings_uncached() -> tuple[dict, str | None]:
         out["receipt_cc_emails"] = [str(x).strip() for x in cc if str(x).strip()]
 
     out["auto_close_day"] = ew.normalize_close_day(data.get("auto_close_day", DEFAULT_SETTINGS["auto_close_day"]))
+    _until = ew.parse_open_until(data.get("manual_open_until"))
+    out["manual_open_until"] = _until.isoformat() if _until else ""
 
     # optional metadata
     out["updated_at"] = str(data.get("updated_at") or "")
@@ -3894,10 +3898,13 @@ if mode == "📋 Le mie indisponibilità":
     # il successivo si è già chiuso automaticamente il giorno di chiusura).
     _first_of_this_month = today.replace(day=1)
     try:
-        _close_day = load_app_settings_from_github()[0].get("auto_close_day", ew.DEFAULT_CLOSE_DAY)
+        _settings_now = load_app_settings_from_github()[0]
     except Exception:
-        _close_day = ew.DEFAULT_CLOSE_DAY
-    default_year, default_month = ew.first_open_month(ew.now_local(), _close_day)
+        _settings_now = DEFAULT_SETTINGS
+    default_year, default_month = ew.first_open_month(
+        ew.now_local(), _settings_now.get("auto_close_day", ew.DEFAULT_CLOSE_DAY),
+        ew.parse_open_until(_settings_now.get("manual_open_until")),
+    )
 
 
     # Set defaults once per session (do not override user choices on rerun)
@@ -4004,9 +4011,10 @@ if mode == "📋 Le mie indisponibilità":
     closed_msg = ""
     # Chiusura automatica del mese mostrato (giorno di chiusura alle 00:00, ora italiana)
     _close_day = ew.normalize_close_day(app_settings.get("auto_close_day", ew.DEFAULT_CLOSE_DAY))
-    _deadline = ew.month_deadline(active_month[0], active_month[1], _close_day)
+    _open_until = ew.parse_open_until(app_settings.get("manual_open_until"))
+    _deadline = ew.month_deadline(active_month[0], active_month[1], _close_day, _open_until)
     _month_label = f"{month_names[active_month[1]]} {active_month[0]}"
-    _month_open = ew.month_is_open(active_month[0], active_month[1], ew.now_local(), _close_day)
+    _month_open = ew.month_is_open(active_month[0], active_month[1], ew.now_local(), _close_day, _open_until)
     if not unav_open:
         closed_msg = "Inserimento chiuso dall'amministratore: puoi solo visualizzare."
         st.warning("🔒 Inserimento indisponibilità temporaneamente **chiuso** dall'amministratore. Puoi solo visualizzare (non puoi salvare).")
@@ -4606,27 +4614,49 @@ else:
             if cur_max < 0:
                 cur_max = 0
 
-            new_open = st.toggle(
-                "Consenti ai medici di inserire/modificare indisponibilità",
-                value=cur_open,
-                help="Se disattivato, i medici possono solo visualizzare le proprie indisponibilità ma non salvarle.",
+            _now_adm = ew.now_local()
+            _cur_until = ew.parse_open_until(app_settings.get("manual_open_until"))
+            if _cur_until and _cur_until <= _now_adm:
+                _cur_until = None                    # riapertura scaduta: vale di nuovo l'automatico
+            _MODE_AUTO = "Automatico (si chiude da solo il giorno scelto sotto)"
+            _MODE_OPEN = "Aperto (riapre subito anche i mesi già chiusi)"
+            _MODE_CLOSED = "Chiuso (per tutti i mesi)"
+            _modes = [_MODE_AUTO, _MODE_OPEN, _MODE_CLOSED]
+            entry_mode = st.radio(
+                "Inserimento da parte dei medici",
+                _modes,
+                index=_modes.index(_MODE_CLOSED if not cur_open else _MODE_OPEN if _cur_until else _MODE_AUTO),
+                help="«Aperto» scavalca il giorno di chiusura fino alla chiusura del mese prossimo, poi torna "
+                     "automatico. «Chiuso»: i medici possono solo visualizzare, finché non cambi tu.",
             )
+            new_open = entry_mode != _MODE_CLOSED
             _cur_close = ew.normalize_close_day(app_settings.get("auto_close_day", ew.DEFAULT_CLOSE_DAY))
             new_close_day = st.number_input(
                 "Chiusura automatica: giorno del mese (alle 00:00, 0 = mai)",
                 min_value=0,
-                max_value=28,
+                max_value=31,
                 value=int(_cur_close),
                 step=1,
                 help="Il giorno N alle 00:00 (ora italiana) si chiude l'inserimento per il mese successivo; "
-                     "i mesi dopo restano aperti. Esempio 21: dicembre si chiude il 21 novembre alle 00:00.",
+                     "i mesi dopo restano aperti. Esempio 21: dicembre si chiude il 21 novembre alle 00:00. "
+                     "Con 29, 30 o 31, nei mesi più corti vale l'ultimo giorno del mese.",
             )
-            if int(new_close_day):
-                _nxt = ew.first_open_month(ew.now_local(), int(new_close_day))
-                st.caption(
-                    f"Oggi i medici possono modificare da **{_nxt[1]:02d}/{_nxt[0]}** in poi "
-                    f"(chiude il {ew.month_deadline(_nxt[0], _nxt[1], int(new_close_day)):%d/%m/%Y} alle 00:00)."
-                )
+            new_until = (
+                ew.manual_open_until(_now_adm, int(new_close_day), _cur_until) if entry_mode == _MODE_OPEN else None
+            )
+            # Effetto delle scelte qui sopra, mese per mese (in corso + 2 successivi).
+            _effect = []
+            for _k in range(3):
+                _ey, _em = _now_adm.year + (_now_adm.month - 1 + _k) // 12, (_now_adm.month - 1 + _k) % 12 + 1
+                _name = f"{ucal.MONTHS[_em - 1]} {_ey}"
+                _dl = ew.month_deadline(_ey, _em, int(new_close_day), new_until)
+                if not new_open or not ew.month_is_open(_ey, _em, _now_adm, int(new_close_day), new_until):
+                    _effect.append(f"🔒 {_name} chiuso")
+                elif _dl is None:
+                    _effect.append(f"✅ {_name} aperto")
+                else:
+                    _effect.append(f"✅ {_name} aperto fino al {_dl - timedelta(days=1):%d/%m/%Y} compreso")
+            st.caption("Con queste scelte, dopo il salvataggio: " + " · ".join(_effect))
             _aS1, _aS2, _aS3, _aS4 = st.columns([1, 1, 1, 1.5])
             with _aS1:
                 new_max = st.number_input(
@@ -4714,6 +4744,7 @@ else:
                     "doctor_caps": {doc: int(v) for doc, v in new_doctor_caps.items()},
                     "receipt_cc_emails": [a for a in new_receipt_cc if a not in _bad_cc],
                     "auto_close_day": int(new_close_day),
+                    "manual_open_until": new_until.isoformat() if new_until else "",
                     "updated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
                     "updated_by": "admin",
                 }

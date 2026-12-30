@@ -561,6 +561,50 @@ class DoctorUnavailabilityFlowTests(unittest.TestCase):
         self.assertEqual(list(table["Medico"]), [DOCTOR])
         self.assertEqual(list(table["Da aggiungere"]), [6])
 
+    def entry_mode(self, admin: AppTest):
+        return next(r for r in admin.main.radio if r.label == "Inserimento da parte dei medici")
+
+    def set_entry_mode(self, admin: AppTest, value: str) -> None:
+        self.entry_mode(admin).set_value(value)
+        admin.run()
+        next(b for b in admin.button if b.label == "Salva impostazioni indisponibilità").click()
+        admin.run()
+        self.assertFalse(admin.exception, admin.exception)
+
+    def test_admin_reopens_by_hand_a_month_closed_by_the_closing_day(self):
+        # Giorno 1 = il mese successivo è sempre già chiuso.
+        self.gh.seed("data/unavailability_settings.yml",
+                     "unavailability_open: true\nmax_unavailability_per_shift: 6\nauto_close_day: 1\n")
+        admin = self.admin_session("🔧 Admin — Configurazione")
+        self.assertTrue(self.entry_mode(admin).value.startswith("Automatico"))
+
+        self.set_entry_mode(admin, next(o for o in self.entry_mode(admin).options if o.startswith("Aperto")))
+        self.assertTrue(self.entry_mode(admin).value.startswith("Aperto"))
+
+        at = self.login(self.new_session())
+        self.assertEqual((self.calendar.last["year"], self.calendar.last["month"]), (YY, MM))
+        self.tap(at, {"type": "set_day", "kind": "unav", "day": 15, "shifts": ["Notte"]})
+        self.save(at)
+        self.assertEqual([r["date"] for r in official_rows(self.gh)], [day(15).isoformat()])
+
+        # Chiuso a mano: chiuso per tutti i mesi; Automatico: di nuovo la regola del giorno.
+        self.set_entry_mode(admin, next(o for o in self.entry_mode(admin).options if o.startswith("Chiuso")))
+        at.run()
+        self.assertIn("dall'amministratore", self.page_text(at))
+        self.set_entry_mode(admin, next(o for o in self.entry_mode(admin).options if o.startswith("Automatico")))
+        at.run()
+        self.assertIn("si è chiuso automaticamente", self.page_text(at))
+
+    def test_closing_day_can_be_31(self):
+        admin = self.admin_session("🔧 Admin — Configurazione")
+        n = next(n for n in admin.number_input if n.label.startswith("Chiusura automatica"))
+        n.set_value(31)
+        admin.run()
+        next(b for b in admin.button if b.label == "Salva impostazioni indisponibilità").click()
+        admin.run()
+        self.assertFalse(admin.exception, admin.exception)
+        self.assertIn("auto_close_day: 31", self.gh.files["data/unavailability_settings.yml"][0])
+
     def test_admin_configuration_shows_receipt_copies(self):
         admin = self.admin_session("🔧 Admin — Configurazione")
 
