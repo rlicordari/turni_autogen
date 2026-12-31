@@ -1556,6 +1556,29 @@ class SolverRegressionTests(unittest.TestCase):
             finally:
                 wb.close()
 
+    def test_drawn_holidays_outside_the_period_do_not_block_the_generation(self):
+        # 31/12/2026: generando 08/01-31/01/2027 il sorteggio di Capodanno dava
+        # "Assegnazione fissa ... del 2027-01-01: turno D non presente in quel giorno".
+        import turni_generator as tg
+        draw = {"festivi_extra": [], "fixed_assignments": [
+            {"doctor": "Trio", "date": "2027-01-01", "column": "D"},     # stesso mese, prima del periodo
+            {"doctor": "Trio", "date": "2027-01-10", "column": "D"},     # domenica dentro il periodo
+            {"doctor": "Trio", "date": "2027-01-17", "column": "H"},     # dopo il periodo
+        ]}
+        with tempfile.TemporaryDirectory() as td:
+            template, out = Path(td) / "t.xlsx", Path(td) / "o.xlsx"
+            create_period_template_xlsx("Regole_Turni.yml", dt.date(2027, 1, 8), dt.date(2027, 1, 11), template)
+
+            stats, _log = tg.generate_schedule(
+                template_xlsx=template, rules_yml=Path("Regole_Turni.yml"), out_xlsx=out, turni_festivi=draw,
+            )
+
+            month = stats["months"]["2027-01"]
+            self.assertIsNone(month.get("solver_error"))
+            self.assertEqual(
+                [(c["date"], c["ok"]) for c in month["fixed_assignments_checked"]], [("2027-01-10", True)],
+            )
+
     def test_solve_across_custom_period_carries_night_into_next_month(self):
         cfg = {
             "columns": {"J": "Notte", "K": "Letto"},

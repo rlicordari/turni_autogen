@@ -6536,14 +6536,17 @@ def generate_schedule(
         existing_fe = list(cfg.get("festivi_extra") or [])
         existing_fe_set = set(str(x).strip() for x in existing_fe)
         cfg["festivi_extra"] = existing_fe + [x for x in tf["festivi_extra"] if x not in existing_fe_set]
-    if tf["fixed_assignments"]:
-        fixed_assignments = list(fixed_assignments or []) + tf["fixed_assignments"]
 
     wb, ws, days = load_template_days(template, sheet_name=sheet_name)
     unav_map = load_unavailability(unav)
-    # Strip unavailability entries that conflict with pre-assigned festivo sorteggio shifts
-    if tf["fixed_assignments"]:
-        _strip_festivi_unavailability(unav_map, tf["fixed_assignments"])
+    # The draw covers the whole year: only the days of this period matter (a period may
+    # start or end mid-month, e.g. 08/01-31/01 without the drawn 01/01 and 06/01).
+    period_dates = {d.date.isoformat() for d in days}
+    drawn = [f for f in tf["fixed_assignments"] if str(f.get("date", "")).strip() in period_dates]
+    if drawn:
+        fixed_assignments = list(fixed_assignments or []) + drawn
+        # Strip unavailability entries that conflict with pre-assigned festivo sorteggio shifts
+        _strip_festivi_unavailability(unav_map, drawn)
     slots, assignment, stats = solve_across_months(
         cfg, days, unav_map,
         carryover_by_month=carryover_by_month,
